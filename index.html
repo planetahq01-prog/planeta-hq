@@ -11952,15 +11952,17 @@ function validRecentlyAddedId(id){ return typeof id==='string'&&/^[A-Za-z0-9_-]{
 function readSharedRecentlyAddedCache(){
   try{
     const saved=JSON.parse(localStorage.getItem(SHARED_RECENTLY_ADDED_CACHE_KEY)||'null');
-    if(saved&&Array.isArray(saved.ids)) return {savedAt:Number(saved.savedAt)||0,ids:new Set(saved.ids.filter(validRecentlyAddedId))};
+    if(saved&&Array.isArray(saved.ids)) return {savedAt:Number(saved.savedAt)||0,ids:new Set(saved.ids.filter(validRecentlyAddedId)),priorityIds:Array.isArray(saved.priorityIds)?saved.priorityIds.filter(validRecentlyAddedId):[]};
   }catch(_){}
   return {savedAt:0,ids:new Set()};
 }
 let sharedRecentlyAddedState=readSharedRecentlyAddedCache();
 let sharedRecentlyAddedIds=sharedRecentlyAddedState.ids;
-function saveSharedRecentlyAddedIds(ids){
+let sharedRecentlyAddedPriorityIds=[];
+function saveSharedRecentlyAddedIds(ids, priorityIds=sharedRecentlyAddedPriorityIds){
   sharedRecentlyAddedIds=new Set([...ids].filter(validRecentlyAddedId));
-  try{ localStorage.setItem(SHARED_RECENTLY_ADDED_CACHE_KEY,JSON.stringify({savedAt:Date.now(),ids:[...sharedRecentlyAddedIds]})); }catch(_){}
+  sharedRecentlyAddedPriorityIds=Array.isArray(priorityIds)?[...new Set(priorityIds.filter(validRecentlyAddedId))]:[];
+  try{ localStorage.setItem(SHARED_RECENTLY_ADDED_CACHE_KEY,JSON.stringify({savedAt:Date.now(),ids:[...sharedRecentlyAddedIds],priorityIds:sharedRecentlyAddedPriorityIds})); }catch(_){}
 }
 function sharedRecentlyAddedUrl(){
   const params=new URLSearchParams({recent_added:'1',code:ACCESS_CODE||'',device:getDeviceId(),type:getDeviceType()});
@@ -11968,7 +11970,7 @@ function sharedRecentlyAddedUrl(){
 }
 async function loadSharedRecentlyAdded({force=false}={}){
   const cached=readSharedRecentlyAddedCache();
-  if(cached.savedAt){ sharedRecentlyAddedIds=cached.ids; }
+  if(cached.savedAt){ sharedRecentlyAddedIds=cached.ids; sharedRecentlyAddedPriorityIds=cached.priorityIds||[]; }
   if(!force&&cached.savedAt&&Date.now()-cached.savedAt<SHARED_RECENTLY_ADDED_CACHE_TTL) return sharedRecentlyAddedIds;
   if(!CONFIG.proxyUrl||!ACCESS_CODE) return sharedRecentlyAddedIds;
   const controller=new AbortController();
@@ -11978,7 +11980,7 @@ async function loadSharedRecentlyAdded({force=false}={}){
     if(!response.ok) throw new Error(`HTTP ${response.status}`);
     const payload=await response.json();
     if(!Array.isArray(payload.ids)) throw new Error('Resposta de recentes compartilhados inválida.');
-    saveSharedRecentlyAddedIds(new Set(payload.ids));
+    saveSharedRecentlyAddedIds(new Set(payload.ids),payload.priorityIds);
   }catch(error){ logWarn('[PlanetaHQ] Não foi possível carregar Adicionados Recentemente compartilhados.',error); }
   finally{ clearTimeout(timer); }
   return sharedRecentlyAddedIds;
@@ -12007,7 +12009,7 @@ async function syncSharedRecentlyAdded(comics){
     if(!response.ok) throw new Error(`HTTP ${response.status}`);
     const payload=await response.json();
     if(!Array.isArray(payload.ids)) throw new Error('Resposta de sincronização compartilhada inválida.');
-    saveSharedRecentlyAddedIds(new Set(payload.ids));
+    saveSharedRecentlyAddedIds(new Set(payload.ids),payload.priorityIds);
     try{ localStorage.setItem(SHARED_RECENTLY_ADDED_SYNC_KEY,JSON.stringify({signature,savedAt:Date.now()})); }catch(_){}
     return true;
   }catch(error){ logWarn('[PlanetaHQ] Não foi possível sincronizar Adicionados Recentemente com o Worker.',error); }
@@ -12041,6 +12043,14 @@ function buildLaunchItems(allFolders, allComics, {pruneMissing=false}={}){
       return !!id && recentComicIds.has(id) && (sharedRecentlyAddedIds.has(id) || hasOwnCustomDetailMetadata(item));
     })
   ];
+  // Itens escolhidos manualmente podem entrar nesta seção mesmo que não tenham
+  // sido detectados como novidade automática; a ordem é compartilhada no Worker.
+  const byId=new Map([...folders,...comics].filter(item=>item?.id!=null).map(item=>[String(item.id),item]));
+  for(const id of sharedRecentlyAddedPriorityIds){
+    const item=byId.get(String(id));
+    if(item&&!items.some(existing=>String(existing.id)===String(id))) items.push(item);
+  }
+  const priorityIndex=new Map(sharedRecentlyAddedPriorityIds.map((id,index)=>[String(id),index]));
   const timestampOf = value=>{
     if(typeof value==='number' && Number.isFinite(value)) return value < 1e12 ? value*1000 : value;
     const parsed=Date.parse(String(value||''));
@@ -12051,6 +12061,9 @@ function buildLaunchItems(allFolders, allComics, {pruneMissing=false}={}){
     timestampOf(item?.modifiedTime)
   );
   return items.sort((a,b)=>{
+    const ai=priorityIndex.has(String(a.id))?priorityIndex.get(String(a.id)):Infinity;
+    const bi=priorityIndex.has(String(b.id))?priorityIndex.get(String(b.id)):Infinity;
+    if(ai!==bi) return ai-bi;
     const dateDiff=itemTimestamp(b)-itemTimestamp(a);
     return dateDiff || String(a.name||'').localeCompare(String(b.name||''),'pt-BR',{numeric:true});
   });
@@ -12430,6 +12443,24 @@ document.body.dataset.shelf = currentShelf; // aplica o tema salvo o quanto ante
 // estante repinta na hora com o que já está em memória, sem esperar
 // IndexedDB nem rede de novo (ver switchShelf).
 let lastHomeSectionsData = null;
+let sharedHomeConfig = null;
+let sharedHomeConfigLoaded = false;
+let sharedHomeConfigPromise = null;
+async function loadSharedHomeConfig(){
+  if(sharedHomeConfigLoaded) return sharedHomeConfig;
+  if(sharedHomeConfigPromise) return sharedHomeConfigPromise;
+  sharedHomeConfigPromise=(async()=>{
+    try{
+      const response=await fetch(`${String(CONFIG.proxyUrl||'').replace(/\/$/,'')}?home_config=1`,{method:'GET',cache:'default'});
+      if(!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload=await response.json();
+      sharedHomeConfig=payload&&payload.config&&payload.config.version===1?payload.config:null;
+    }catch(error){ logWarn('[PlanetaHQ] A configuração compartilhada da Home não pôde ser carregada; mantendo as seções padrão.',error); }
+    sharedHomeConfigLoaded=true;
+    return sharedHomeConfig;
+  })();
+  return sharedHomeConfigPromise;
+}
 
 // Um item de "Continuar lendo" pertence a uma estante se o caminho de
 // coleções salvo (path, gravado em saveProgress) contém o nome de alguma das
@@ -12969,16 +13000,31 @@ function paintHomeSectionsNow(wrap, data){
     const secVariadas=buildHQsVariadasSection(variadasRoot,variedItems);
     if(secVariadas)built['variadas']=secVariadas;
   }
-  const orderedKeys = currentShelf==='variados'
-    ? ['variadas']
-    : ['destaques','lancamentos','continuar', ...shelfDef.sections];
-  orderedKeys.forEach(k=>{
-    if(built[k]){
-      built[k].dataset.homeKey = k; // âncora estável pra restaurar a posição da Home (ver captureHomeScroll)
-      staging.appendChild(built[k]);
-      anySection = true;
-    }
-  });
+  const customSections=sharedHomeConfig?.shelves?.[currentShelf]?.sections;
+  if(Array.isArray(customSections)){
+    const itemsById=new Map();
+    [...(Array.isArray(allFolders)?allFolders:[]),...(Array.isArray(allComics)?allComics:[])].forEach(item=>{if(item?.id!=null&&!itemsById.has(String(item.id)))itemsById.set(String(item.id),item);});
+    customSections.forEach((configSection,index)=>{
+      if(!configSection||configSection.visible===false)return;
+      const items=(Array.isArray(configSection.itemIds)?configSection.itemIds:[]).map(id=>itemsById.get(String(id))).filter(Boolean);
+      const section=buildHomeSection(String(configSection.title||'Seção'),items,buildMixedCarouselCard,{keepEmpty:true,hideViewAll:true,emptyMessage:'Esta seção ainda não tem itens disponíveis no catálogo carregado.'});
+      if(section){
+        section.dataset.homeKey=`custom-${configSection.id||index}`;
+        section.dataset.homeSectionId=String(configSection.id||index);
+        staging.appendChild(section);
+        anySection=true;
+      }
+    });
+  }else{
+    const orderedKeys = currentShelf==='variados' ? ['variadas'] : ['destaques','lancamentos','continuar', ...shelfDef.sections];
+    orderedKeys.forEach(k=>{
+      if(built[k]){
+        built[k].dataset.homeKey = k; // âncora estável pra restaurar a posição da Home (ver captureHomeScroll)
+        staging.appendChild(built[k]);
+        anySection = true;
+      }
+    });
+  }
 
   if(!anySection){
     // Antes, quando nenhuma seção tinha o que mostrar, a Home ficava
@@ -13087,7 +13133,7 @@ async function renderHomeSections(forceRefresh, onProgress, {invalidatePersisten
   // depois de carregar o catálogo de metadados do Worker. As fichas locais
   // continuam imediatamente disponíveis; esta promessa também aproveita o
   // carregamento compartilhado/cacheado usado pelo restante do app.
-  await Promise.all([loadAllCustomDetailMetadata(),loadSharedRecentlyAdded({force:forceRefresh})]);
+  await Promise.all([loadAllCustomDetailMetadata(),loadSharedRecentlyAdded({force:forceRefresh}),loadSharedHomeConfig()]);
   if(isStale(myToken)) return;
 
   // 1) Se já temos algo em cache (mesmo desatualizado, mesmo durante um
