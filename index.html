@@ -11954,11 +11954,11 @@ function readSharedRecentlyAddedCache(){
     const saved=JSON.parse(localStorage.getItem(SHARED_RECENTLY_ADDED_CACHE_KEY)||'null');
     if(saved&&Array.isArray(saved.ids)) return {savedAt:Number(saved.savedAt)||0,ids:new Set(saved.ids.filter(validRecentlyAddedId)),priorityIds:Array.isArray(saved.priorityIds)?saved.priorityIds.filter(validRecentlyAddedId):[]};
   }catch(_){}
-  return {savedAt:0,ids:new Set()};
+  return {savedAt:0,ids:new Set(),priorityIds:[]};
 }
 let sharedRecentlyAddedState=readSharedRecentlyAddedCache();
 let sharedRecentlyAddedIds=sharedRecentlyAddedState.ids;
-let sharedRecentlyAddedPriorityIds=[];
+let sharedRecentlyAddedPriorityIds=sharedRecentlyAddedState.priorityIds||[];
 function saveSharedRecentlyAddedIds(ids, priorityIds=sharedRecentlyAddedPriorityIds){
   sharedRecentlyAddedIds=new Set([...ids].filter(validRecentlyAddedId));
   sharedRecentlyAddedPriorityIds=Array.isArray(priorityIds)?[...new Set(priorityIds.filter(validRecentlyAddedId))]:[];
@@ -12043,8 +12043,7 @@ function buildLaunchItems(allFolders, allComics, {pruneMissing=false}={}){
       return !!id && recentComicIds.has(id) && (sharedRecentlyAddedIds.has(id) || hasOwnCustomDetailMetadata(item));
     })
   ];
-  // Itens escolhidos manualmente podem entrar nesta seção mesmo que não tenham
-  // sido detectados como novidade automática; a ordem é compartilhada no Worker.
+  // Itens escolhidos manualmente entram nesta seção mesmo sem detecção automática.
   const byId=new Map([...folders,...comics].filter(item=>item?.id!=null).map(item=>[String(item.id),item]));
   for(const id of sharedRecentlyAddedPriorityIds){
     const item=byId.get(String(id));
@@ -12443,24 +12442,6 @@ document.body.dataset.shelf = currentShelf; // aplica o tema salvo o quanto ante
 // estante repinta na hora com o que já está em memória, sem esperar
 // IndexedDB nem rede de novo (ver switchShelf).
 let lastHomeSectionsData = null;
-let sharedHomeConfig = null;
-let sharedHomeConfigLoaded = false;
-let sharedHomeConfigPromise = null;
-async function loadSharedHomeConfig(){
-  if(sharedHomeConfigLoaded) return sharedHomeConfig;
-  if(sharedHomeConfigPromise) return sharedHomeConfigPromise;
-  sharedHomeConfigPromise=(async()=>{
-    try{
-      const response=await fetch(`${String(CONFIG.proxyUrl||'').replace(/\/$/,'')}?home_config=1`,{method:'GET',cache:'default'});
-      if(!response.ok) throw new Error(`HTTP ${response.status}`);
-      const payload=await response.json();
-      sharedHomeConfig=payload&&payload.config&&payload.config.version===1?payload.config:null;
-    }catch(error){ logWarn('[PlanetaHQ] A configuração compartilhada da Home não pôde ser carregada; mantendo as seções padrão.',error); }
-    sharedHomeConfigLoaded=true;
-    return sharedHomeConfig;
-  })();
-  return sharedHomeConfigPromise;
-}
 
 // Um item de "Continuar lendo" pertence a uma estante se o caminho de
 // coleções salvo (path, gravado em saveProgress) contém o nome de alguma das
@@ -13000,31 +12981,16 @@ function paintHomeSectionsNow(wrap, data){
     const secVariadas=buildHQsVariadasSection(variadasRoot,variedItems);
     if(secVariadas)built['variadas']=secVariadas;
   }
-  const customSections=sharedHomeConfig?.shelves?.[currentShelf]?.sections;
-  if(Array.isArray(customSections)){
-    const itemsById=new Map();
-    [...(Array.isArray(allFolders)?allFolders:[]),...(Array.isArray(allComics)?allComics:[])].forEach(item=>{if(item?.id!=null&&!itemsById.has(String(item.id)))itemsById.set(String(item.id),item);});
-    customSections.forEach((configSection,index)=>{
-      if(!configSection||configSection.visible===false)return;
-      const items=(Array.isArray(configSection.itemIds)?configSection.itemIds:[]).map(id=>itemsById.get(String(id))).filter(Boolean);
-      const section=buildHomeSection(String(configSection.title||'Seção'),items,buildMixedCarouselCard,{keepEmpty:true,hideViewAll:true,emptyMessage:'Esta seção ainda não tem itens disponíveis no catálogo carregado.'});
-      if(section){
-        section.dataset.homeKey=`custom-${configSection.id||index}`;
-        section.dataset.homeSectionId=String(configSection.id||index);
-        staging.appendChild(section);
-        anySection=true;
-      }
-    });
-  }else{
-    const orderedKeys = currentShelf==='variados' ? ['variadas'] : ['destaques','lancamentos','continuar', ...shelfDef.sections];
-    orderedKeys.forEach(k=>{
-      if(built[k]){
-        built[k].dataset.homeKey = k; // âncora estável pra restaurar a posição da Home (ver captureHomeScroll)
-        staging.appendChild(built[k]);
-        anySection = true;
-      }
-    });
-  }
+  const orderedKeys = currentShelf==='variados'
+    ? ['variadas']
+    : ['destaques','lancamentos','continuar', ...shelfDef.sections];
+  orderedKeys.forEach(k=>{
+    if(built[k]){
+      built[k].dataset.homeKey = k; // âncora estável pra restaurar a posição da Home (ver captureHomeScroll)
+      staging.appendChild(built[k]);
+      anySection = true;
+    }
+  });
 
   if(!anySection){
     // Antes, quando nenhuma seção tinha o que mostrar, a Home ficava
@@ -13133,7 +13099,7 @@ async function renderHomeSections(forceRefresh, onProgress, {invalidatePersisten
   // depois de carregar o catálogo de metadados do Worker. As fichas locais
   // continuam imediatamente disponíveis; esta promessa também aproveita o
   // carregamento compartilhado/cacheado usado pelo restante do app.
-  await Promise.all([loadAllCustomDetailMetadata(),loadSharedRecentlyAdded({force:forceRefresh}),loadSharedHomeConfig()]);
+  await Promise.all([loadAllCustomDetailMetadata(),loadSharedRecentlyAdded({force:forceRefresh})]);
   if(isStale(myToken)) return;
 
   // 1) Se já temos algo em cache (mesmo desatualizado, mesmo durante um
